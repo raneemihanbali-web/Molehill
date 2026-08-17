@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>One Square Closer — Prototype</title>
+<style>
+  html, body { margin:0; padding:0; background:#EDEEE3; min-height:100vh; display:flex; align-items:flex-start; justify-content:center; }
+  body { padding: 32px 12px; box-sizing: border-box; }
+</style>
+</head>
+<body>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap');
+
+  #osc-root {
+    --ink: #21261F;
+    --ink-soft: #565B4F;
+    --ink-faint: #8B9082;
+    --paper: #F1F2E9;
+    --card: #FFFFFF;
+    --line: #DEDFCF;
+    --pine: #145B54;
+    --pine-deep: #0D3E39;
+    --pine-wash: #E4F0EC;
+    --clay: #C67A3B;
+    --clay-wash: #F7E9DA;
+    --err: #B0473C;
+    font-family: 'Inter', sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+    max-width: 460px;
+    margin: 0 auto;
+    padding: 28px 22px 34px;
+    border-radius: 20px;
+    box-sizing: border-box;
+    position: relative;
+  }
+  #osc-root * { box-sizing: border-box; }
+  .osc-serif { font-family: 'Fraunces', serif; }
+  .osc-mono { font-family: 'IBM Plex Mono', monospace; }
+  .osc-btn {
+    font-family: 'Inter', sans-serif;
+    font-size: 15px;
+    font-weight: 500;
+    border-radius: 11px;
+    padding: 13px 20px;
+    border: 1.5px solid var(--pine);
+    background: var(--pine);
+    color: #FBFBF6;
+    cursor: pointer;
+    width: 100%;
+    transition: transform .08s ease, opacity .15s ease;
+  }
+  .osc-btn:hover { opacity: .92; }
+  .osc-btn:active { transform: scale(0.98); }
+  .osc-btn-ghost {
+    background: transparent;
+    color: var(--pine-deep);
+    border: 1.5px solid var(--line);
+  }
+  .osc-btn-ghost:hover { border-color: var(--pine); }
+  .osc-btn-sm { width: auto; padding: 9px 16px; font-size: 13px; border-radius: 9px; }
+  .osc-fade { animation: osc-fade-in .35s ease; }
+  @keyframes osc-fade-in { from { opacity: 0; transform: translateY(6px);} to { opacity: 1; transform: translateY(0);} }
+  #osc-root input[type=text], #osc-root textarea {
+    font-family: 'Inter', sans-serif;
+    font-size: 15px;
+    width: 100%;
+    border: 1.5px solid var(--line);
+    border-radius: 11px;
+    padding: 12px 14px;
+    background: var(--card);
+    color: var(--ink);
+    resize: none;
+  }
+  #osc-root input[type=text]:focus, #osc-root textarea:focus {
+    outline: none;
+    border-color: var(--pine);
+  }
+  .osc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1.5px solid var(--line);
+    background: var(--card);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--ink-soft);
+    cursor: pointer;
+  }
+  .osc-chip.active { border-color: var(--pine); background: var(--pine-wash); color: var(--pine-deep); }
+  .osc-square {
+    width: 15px; height: 15px; border-radius: 4px; flex-shrink: 0;
+  }
+</style>
+
+<div id="osc-root">
+  <div id="osc-screen"></div>
+</div>
+
+<script>
+(function() {
+  const root = document.getElementById('osc-root');
+  const screen = document.getElementById('osc-screen');
+
+  let state = {
+    goal: null,          // { text, notes }
+    energy: null,        // 10/30/60/90
+    roadmap: [],         // array of stage strings (hidden, for AI context)
+    squares: [],         // completed squares: { text, feeling }
+    current: null,       // { text, minutes, microSteps: [] }
+    stage: 'loading'
+  };
+
+  function esc(s) {
+    const d = document.createElement('div');
+    d.textContent = s == null ? '' : String(s);
+    return d.innerHTML;
+  }
+
+  async function save() {
+    try { await window.storage.set('osc:state', JSON.stringify(state), false); } catch (e) {}
+  }
+  async function load() {
+    try {
+      const r = await window.storage.get('osc:state', false);
+      if (r && r.value) state = JSON.parse(r.value);
+    } catch (e) {}
+  }
+  async function resetAll() {
+    state = { goal: null, energy: null, roadmap: [], squares: [], current: null, stage: 'newgoal' };
+    await save();
+    render();
+  }
+
+  async function callAI(systemPrompt, userPrompt) {
+    const resp = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude-sonnet-4-6',
+        max_tokens: 1000,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }]
+      })
+    });
+    const data = await resp.json();
+    const block = (data.content || []).find(c => c.type === 'text');
+    const text = block ? block.text : '{}';
+    const cleaned = text.replace(/```json|```/g, '').trim();
+    return JSON.parse(cleaned);
+  }
+
+  const SYS = "You are the quiet planning engine behind an ADHD-friendly app called One Square Closer. The app never shows the user a full task list. It only ever shows ONE small next action at a time, called a Square. Squares must be extremely concrete, physical or single-click actions - things that take under 10 minutes, ideally 2-5. Never output vague actions like 'work on X' or 'start planning Y'. Respond ONLY with strict JSON, no prose, no markdown fences.";
+
+  async function generateFirstSquare() {
+    const prompt = `Goal: "${state.goal.text}"\nUser energy today: ${state.energy}/100.\n\nReturn JSON: {"roadmap": [5-8 short stage names toward this goal], "square": {"text": "one tiny concrete first action, imperative voice", "minutes": estimated integer minutes}}`;
+    const out = await callAI(SYS, prompt);
+    state.roadmap = out.roadmap || [];
+    state.current = { text: out.square.text, minutes: out.square.minutes || 3, microSteps: [] };
+  }
+
+  async function generateNextSquare(feeling) {
+    const history = state.squares.slice(-5).map(s => `- ${s.text} (felt: ${s.feeling})`).join('\n');
+    const prompt = `Goal: "${state.goal.text}"\nHidden roadmap stages: ${JSON.stringify(state.roadmap)}\nEnergy today: ${state.energy}/100\nRecently completed Squares:\n${history}\nMost recent feeling: ${feeling}\n\nIf recent feelings trend toward "too much" or "hard", make the next Square smaller than usual. If trending "easy", you may size it slightly larger, but never more than 10 minutes. Pick the logical next concrete action following the roadmap.\n\nReturn JSON: {"square": {"text": "one tiny concrete next action, imperative voice", "minutes": estimated integer minutes}}`;
+    const out = await callAI(SYS, prompt);
+    state.current = { text: out.square.text, minutes: out.square.minutes || 3, microSteps: [] };
+  }
+
+  async function generateBreakdown() {
+    const prompt = `This Square currently feels too big for the user: "${state.current.text}"\n\nBreak it into 3-5 much smaller sequential micro-steps, each a few seconds to 1 minute, imperative voice, extremely physical/concrete.\n\nReturn JSON: {"steps": ["...", "...", "..."]}`;
+    const out = await callAI(SYS, prompt);
+    state.current.microSteps = out.steps || [];
+  }
+
+  function squareGrid(total, filled) {
+    const cells = [];
+    const cols = 8;
+    const rows = Math.max(4, Math.ceil(total / cols) + 1);
+    let n = 0;
+    let html = '<div style="display:grid;grid-template-columns:repeat(' + cols + ',1fr);gap:7px;">';
+    for (let i = 0; i < rows * cols; i++) {
+      const done = n < filled;
+      const isCurrent = n === filled;
+      html += `<div class="osc-square" style="background:${done ? 'var(--pine)' : (isCurrent ? 'var(--clay)' : 'var(--line)')}; opacity:${done || isCurrent ? '1' : '.5'};"></div>`;
+      n++;
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function screenShell(inner, opts) {
+    opts = opts || {};
+    return `
+      <div class="osc-fade">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:22px;">
+          <span class="osc-mono" style="font-size:11px;letter-spacing:.06em;color:var(--ink-faint);text-transform:uppercase;">One square closer</span>
+          ${opts.showReset ? '<button id="osc-reset-link" style="background:none;border:none;font-size:12px;color:var(--ink-faint);cursor:pointer;text-decoration:underline;">Start over</button>' : '<span></span>'}
+        </div>
+        ${inner}
+      </div>
+    `;
+  }
+
+  function render() {
+    if (state.stage === 'loading') {
+      screen.innerHTML = screenShell(`
+        <p style="text-align:center;color:var(--ink-faint);padding:60px 0;">Loading…</p>
+      `);
+      return;
+    }
+
+    if (state.stage === 'newgoal') {
+      screen.innerHTML = screenShell(`
+        <h1 class="osc-serif" style="font-size:26px;font-weight:500;line-height:1.3;margin:0 0 8px;">What do you want to accomplish?</h1>
+        <p style="color:var(--ink-soft);font-size:14px;margin:0 0 20px;">Big, small, vague, half-formed — all fine. We'll find the next square, not the whole plan.</p>
+        <textarea id="osc-goal-input" rows="3" placeholder="I want to..." style="margin-bottom:14px;"></textarea>
+        <div id="osc-goal-err" style="color:var(--err);font-size:13px;margin-bottom:10px;display:none;"></div>
+        <button class="osc-btn" id="osc-goal-next">Continue</button>
+      `);
+      document.getElementById('osc-goal-next').onclick = () => {
+        const val = document.getElementById('osc-goal-input').value.trim();
+        const errEl = document.getElementById('osc-goal-err');
+        if (!val) {
+          errEl.textContent = 'Type a goal first — even a rough one.';
+          errEl.style.display = 'block';
+          return;
+        }
+        state.goal = { text: val };
+        state.stage = 'energy';
+        save(); render();
+      };
+      return;
+    }
+
+    if (state.stage === 'energy') {
+      const levels = [
+        [10, 'Barely functioning'],
+        [30, 'I can do something'],
+        [60, 'Pretty good'],
+        [90, "Let's go"]
+      ];
+      screen.innerHTML = screenShell(`
+        <h1 class="osc-serif" style="font-size:24px;font-weight:500;line-height:1.3;margin:0 0 8px;">How much battery do you have today?</h1>
+        <p style="color:var(--ink-soft);font-size:14px;margin:0 0 20px;">This changes the size of what we ask of you — not whether you show up.</p>
+        <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px;">
+          ${levels.map(([v, label]) => `
+            <button class="osc-chip osc-energy-opt" data-v="${v}" style="justify-content:flex-start;width:100%;text-align:left;padding:13px 16px;">
+              <span class="osc-mono" style="font-weight:500;">${v}%</span>&nbsp;&nbsp;${esc(label)}
+            </button>
+          `).join('')}
+        </div>
+      `, { showReset: true });
+      document.querySelectorAll('.osc-energy-opt').forEach(btn => {
+        btn.onclick = async () => {
+          state.energy = parseInt(btn.dataset.v, 10);
+          state.stage = 'generating';
+          render();
+          try {
+            await generateFirstSquare();
+            state.stage = 'today';
+          } catch (e) {
+            state.stage = 'error';
+            state.errorMsg = "Couldn't reach the planning engine. Try again.";
+          }
+          save(); render();
+        };
+      });
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'generating') {
+      screen.innerHTML = screenShell(`
+        <div style="text-align:center;padding:70px 0;">
+          <p class="osc-serif" style="font-size:18px;color:var(--ink-soft);">Finding your next square…</p>
+        </div>
+      `);
+      return;
+    }
+
+    if (state.stage === 'error') {
+      screen.innerHTML = screenShell(`
+        <div style="text-align:center;padding:50px 0;">
+          <p style="color:var(--err);margin-bottom:16px;">${esc(state.errorMsg || 'Something went wrong.')}</p>
+          <button class="osc-btn osc-btn-ghost" id="osc-retry" style="width:auto;display:inline-block;">Try again</button>
+        </div>
+      `, { showReset: true });
+      document.getElementById('osc-retry').onclick = async () => {
+        state.stage = 'generating'; render();
+        try {
+          if (state.current) { /* retry next-square path handled elsewhere */ }
+          await generateFirstSquare();
+          state.stage = 'today';
+        } catch (e) { state.stage = 'error'; }
+        save(); render();
+      };
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'today') {
+      const sq = state.current;
+      screen.innerHTML = screenShell(`
+        <p style="font-size:13px;color:var(--ink-faint);margin:0 0 6px;">Today's square</p>
+        <div style="background:var(--card);border:1.5px solid var(--line);border-radius:16px;padding:26px 22px;margin-bottom:16px;">
+          <p class="osc-serif" style="font-size:22px;font-weight:500;line-height:1.35;margin:0 0 14px;">${esc(sq.text)}</p>
+          <p class="osc-mono" style="font-size:13px;color:var(--pine-deep);margin:0;">~${esc(sq.minutes)} min</p>
+        </div>
+        <button class="osc-btn" id="osc-start" style="margin-bottom:10px;">Start</button>
+        <button class="osc-btn osc-btn-ghost" id="osc-toobig">This feels too big</button>
+        <p style="text-align:center;margin-top:24px;">
+          <button id="osc-view-map" style="background:none;border:none;color:var(--ink-faint);font-size:13px;text-decoration:underline;cursor:pointer;">See your progress</button>
+        </p>
+      `, { showReset: true });
+      document.getElementById('osc-start').onclick = () => { state.stage = 'active'; save(); render(); };
+      document.getElementById('osc-toobig').onclick = async () => {
+        state.stage = 'breaking';
+        render();
+        try { await generateBreakdown(); state.stage = 'micro'; }
+        catch (e) { state.stage = 'error'; state.errorMsg = "Couldn't break that down. Try again."; }
+        save(); render();
+      };
+      document.getElementById('osc-view-map').onclick = () => { state.stage = 'map'; render(); };
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'breaking') {
+      screen.innerHTML = screenShell(`<div style="text-align:center;padding:70px 0;"><p class="osc-serif" style="font-size:18px;color:var(--ink-soft);">Breaking it down…</p></div>`);
+      return;
+    }
+
+    if (state.stage === 'micro') {
+      const steps = state.current.microSteps;
+      screen.innerHTML = screenShell(`
+        <p style="font-size:13px;color:var(--ink-faint);margin:0 0 6px;">Smaller steps</p>
+        <div style="background:var(--card);border:1.5px solid var(--line);border-radius:16px;padding:22px;margin-bottom:16px;">
+          ${steps.map((s, i) => `
+            <div style="display:flex;align-items:flex-start;gap:10px;padding:9px 0;${i < steps.length - 1 ? 'border-bottom:1px solid var(--line);' : ''}">
+              <span class="osc-mono" style="color:var(--ink-faint);font-size:13px;min-width:16px;">${i + 1}</span>
+              <span style="font-size:15px;">${esc(s)}</span>
+            </div>
+          `).join('')}
+        </div>
+        <button class="osc-btn" id="osc-micro-start">Start with the first one</button>
+      `, { showReset: true });
+      document.getElementById('osc-micro-start').onclick = () => { state.stage = 'active'; save(); render(); };
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'active') {
+      screen.innerHTML = screenShell(`
+        <div style="text-align:center;padding:30px 10px;">
+          <p class="osc-serif" style="font-size:20px;font-weight:500;line-height:1.4;margin:0 0 28px;">${esc(state.current.text)}</p>
+          <button class="osc-btn" id="osc-complete" style="margin-bottom:12px;">Done</button>
+          <button class="osc-btn osc-btn-ghost" id="osc-notyet">Not finished — save my place</button>
+        </div>
+      `, { showReset: true });
+      document.getElementById('osc-complete').onclick = () => { state.stage = 'feedback'; save(); render(); };
+      document.getElementById('osc-notyet').onclick = () => { state.stage = 'saveplace'; render(); };
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'saveplace') {
+      screen.innerHTML = screenShell(`
+        <h1 class="osc-serif" style="font-size:22px;font-weight:500;margin:0 0 18px;">Where did you get to?</h1>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <button class="osc-chip" id="osc-almost" style="width:100%;justify-content:flex-start;padding:13px 16px;">Almost there</button>
+          <button class="osc-chip" id="osc-notstart" style="width:100%;justify-content:flex-start;padding:13px 16px;">Didn't start</button>
+        </div>
+      `, { showReset: true });
+      document.getElementById('osc-almost').onclick = () => { state.stage = 'today'; save(); render(); };
+      document.getElementById('osc-notstart').onclick = () => { state.stage = 'today'; save(); render(); };
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'feedback') {
+      screen.innerHTML = screenShell(`
+        <div style="text-align:center;padding:10px 0 20px;">
+          <p class="osc-serif" style="font-size:22px;font-weight:500;color:var(--pine-deep);margin:0 0 4px;">Square complete.</p>
+          <p style="color:var(--ink-soft);font-size:14px;margin:0 0 26px;">How did that feel?</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <button class="osc-chip osc-feel" data-f="easy" style="justify-content:center;padding:14px;">Easy</button>
+            <button class="osc-chip osc-feel" data-f="fine" style="justify-content:center;padding:14px;">Fine</button>
+            <button class="osc-chip osc-feel" data-f="hard" style="justify-content:center;padding:14px;">Hard</button>
+            <button class="osc-chip osc-feel" data-f="too much" style="justify-content:center;padding:14px;">Too much</button>
+          </div>
+          <button id="osc-skip-feel" style="margin-top:16px;background:none;border:none;color:var(--ink-faint);font-size:13px;text-decoration:underline;cursor:pointer;">Skip</button>
+        </div>
+      `, { showReset: true });
+      const proceed = async (feeling) => {
+        state.squares.push({ text: state.current.text, feeling: feeling || 'skipped' });
+        state.stage = 'generating';
+        render();
+        try { await generateNextSquare(feeling || 'fine'); state.stage = 'today'; }
+        catch (e) { state.stage = 'error'; state.errorMsg = "Couldn't line up the next square. Try again."; }
+        save(); render();
+      };
+      document.querySelectorAll('.osc-feel').forEach(b => b.onclick = () => proceed(b.dataset.f));
+      document.getElementById('osc-skip-feel').onclick = () => proceed(null);
+      bindReset();
+      return;
+    }
+
+    if (state.stage === 'map') {
+      const total = state.squares.length + 6;
+      screen.innerHTML = screenShell(`
+        <h1 class="osc-serif" style="font-size:20px;font-weight:500;margin:0 0 4px;">${esc(state.goal.text)}</h1>
+        <p class="osc-mono" style="font-size:13px;color:var(--pine-deep);margin:0 0 18px;">${state.squares.length} square${state.squares.length === 1 ? '' : 's'} moved</p>
+        ${squareGrid(total, state.squares.length)}
+        <div style="margin-top:22px;">
+          ${state.squares.length ? state.squares.slice().reverse().slice(0, 8).map(s => `
+            <div style="display:flex;align-items:center;gap:8px;padding:6px 0;font-size:13px;color:var(--ink-soft);">
+              <span style="color:var(--pine);">✓</span> ${esc(s.text)}
+            </div>
+          `).join('') : '<p style="font-size:13px;color:var(--ink-faint);">No squares completed yet — that\\'s fine, the goal will still be here.</p>'}
+        </div>
+        <button class="osc-btn" id="osc-back-today" style="margin-top:22px;">Back to today's square</button>
+      `, { showReset: true });
+      document.getElementById('osc-back-today').onclick = () => { state.stage = 'today'; render(); };
+      bindReset();
+      return;
+    }
+  }
+
+  function bindReset() {
+    const el = document.getElementById('osc-reset-link');
+    if (el) el.onclick = () => {
+      if (confirm('Start over with a new goal? This clears your current progress.')) resetAll();
+    };
+  }
+
+  (async function init() {
+    await load();
+    if (!state.goal) state.stage = 'newgoal';
+    else if (!state.current) state.stage = 'energy';
+    else if (state.stage === 'loading' || state.stage === 'generating' || state.stage === 'breaking') state.stage = 'today';
+    render();
+  })();
+})();
+</script>
+
+</body>
+</html>
